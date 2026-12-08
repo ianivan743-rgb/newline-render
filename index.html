@@ -26,6 +26,20 @@
       line-height: 1.4;
     }
     textarea:focus { outline: none; border-color: #4f46e5; box-shadow: 0 0 0 3px rgba(79,70,229,.12); }
+    .ta-wrap { position: relative; flex: 1; display: flex; min-height: 0; }
+    .ta-wrap textarea { flex: 1; }
+    /* 左侧选区高亮叠层：与 textarea 文本逐字对齐，仅失焦时显示（失焦时原生选区不可见） */
+    .raw-hl {
+      position: absolute; top: 1px; left: 1px;
+      overflow: hidden; pointer-events: none;
+      color: transparent;
+      padding: 10px; box-sizing: border-box;
+      font-family: ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;
+      font-size: 13px; line-height: 1.4;
+      white-space: pre-wrap; word-break: break-word;
+      border-radius: 8px;
+    }
+    .raw-hl mark { background: rgba(255,214,90,.55); color: transparent; border-radius: 2px; box-shadow: 0 0 0 1px rgba(212,160,23,.4); }
     .output {
       width: 100%; height: 100%;
       padding: 10px;
@@ -80,6 +94,7 @@
     .j-token:hover { background: rgba(79,70,229,.08); box-shadow: 0 0 0 1px rgba(79,70,229,.25); cursor: text; }
     .j-token:focus { outline: none; background: #fff; box-shadow: 0 0 0 2px #4f46e5; }
     .j-token.j-invalid { background: #fdecef; box-shadow: 0 0 0 2px #b00020; }
+    .j-token.j-linked { background: rgba(255,214,90,.45); box-shadow: 0 0 0 1px rgba(212,160,23,.5); }
 
     /* ===== 滚动条 ===== */
     .output::-webkit-scrollbar, textarea::-webkit-scrollbar, #historyPanel::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -110,7 +125,10 @@
         <span>原始文本</span>
         <span class="badge" id="rawInfo"></span>
       </div>
-      <textarea id="raw" placeholder="粘贴文本或JSON，例如：\r\n第一行\r\n第二行 或  [{&quot;a&quot;:1}]"></textarea>
+      <div class="ta-wrap">
+        <textarea id="raw" placeholder="粘贴文本或JSON，例如：\r\n第一行\r\n第二行 或  [{&quot;a&quot;:1}]"></textarea>
+        <div id="rawHl" class="raw-hl" aria-hidden="true"></div>
+      </div>
     </div>
 
     <div class="panel">
@@ -517,14 +535,96 @@
 
   function setRightHtml(html) { outEl.innerHTML = html; }
   function getTextareaSelection(el) { return { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 }; }
-  function setTextareaSelection(el, start, end) { el.focus(); el.setSelectionRange(start, end); }
 
-  // 程序化设置左侧选区时，抑制 select 事件引发的右侧重渲染（保护编辑光标）
-  let suppressSelectEvent = false;
-  function setRawSelectionNoFocus(start, end) {
-    suppressSelectEvent = true;
-    rawEl.setSelectionRange(start, end);
-    setTimeout(() => { suppressSelectEvent = false; }, 0);
+  // ============= 2.5) 左侧高亮叠层 + 右侧选区偏移 =============
+  const rawHl = document.getElementById("rawHl");
+  let rawHlRanges = [];
+
+  function syncRawHlBox() {
+    rawHl.style.width = rawEl.clientWidth + "px";
+    rawHl.style.height = rawEl.clientHeight + "px";
+    rawHl.scrollTop = rawEl.scrollTop;
+    rawHl.scrollLeft = rawEl.scrollLeft;
+  }
+
+  function renderRawHl(reveal = false) {
+    // 左侧自身聚焦时原生选区可见，不再叠加
+    if (!rawHlRanges.length || document.activeElement === rawEl) { rawHl.innerHTML = ""; return; }
+    const raw = rawEl.value;
+    let html = "", pos = 0;
+    for (const [s, e] of rawHlRanges) {
+      const a = Math.max(0, Math.min(raw.length, s));
+      const b = Math.max(a, Math.min(raw.length, e));
+      html += escapeHtml(raw.slice(pos, a)) + "<mark>" + escapeHtml(raw.slice(a, b)) + "</mark>";
+      pos = b;
+    }
+    html += escapeHtml(raw.slice(pos));
+    rawHl.innerHTML = html;
+    syncRawHlBox();
+    if (reveal) {
+      const m = rawHl.querySelector("mark");
+      if (m) {
+        const top = m.offsetTop, view = rawEl.clientHeight, st = rawEl.scrollTop;
+        if (top < st + 10 || top > st + view - 30) {
+          rawEl.scrollTop = Math.max(0, top - view / 2);
+          syncRawHlBox();
+        }
+      }
+    }
+  }
+
+  function setRawHlRanges(ranges, reveal = false) {
+    const sorted = ranges.filter(r => r && r[1] > r[0]).sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const r of sorted) {
+      const last = merged[merged.length - 1];
+      if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+      else merged.push([r[0], r[1]]);
+    }
+    rawHlRanges = merged;
+    renderRawHl(reveal);
+  }
+
+  rawEl.addEventListener("scroll", syncRawHlBox);
+  rawEl.addEventListener("focus", renderRawHl);
+  rawEl.addEventListener("blur", renderRawHl);
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(syncRawHlBox).observe(rawEl);
+
+  // 计算右侧 contenteditable 选区的字符偏移（与 extractEditableText 计数规则一致）
+  function getDomSelectionOffsets(root) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    const r = sel.getRangeAt(0);
+    let pos = 0, start = null, end = null;
+    // 逐节点遍历：文本节点按字符、BR 按 1、块级边界按 1 计数
+    function visit(node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const len = node.nodeValue.length;
+        if (node === r.startContainer) start = pos + Math.min(r.startOffset, len);
+        if (node === r.endContainer) end = pos + Math.min(r.endOffset, len);
+        pos += len;
+        return;
+      }
+      if (node.nodeName === "BR") { pos += 1; return; }
+      const isBlock = /^(DIV|P|LI|PRE)$/.test(node.nodeName);
+      if (isBlock && pos > 0) {
+        // 块级换行计入偏移；元素容器边界落在子节点粒度上
+        if (node === r.startContainer && r.startOffset === 0) start = pos;
+        pos += 1;
+      }
+      const kids = node.childNodes;
+      for (let i = 0; i < kids.length; i++) {
+        if (node === r.startContainer && r.startOffset === i) start = pos;
+        if (node === r.endContainer && r.endOffset === i) end = pos;
+        visit(kids[i]);
+      }
+      if (node === r.startContainer && r.startOffset === kids.length) start = pos;
+      if (node === r.endContainer && r.endOffset === kids.length) end = pos;
+    }
+    visit(root);
+    if (start == null) start = pos;
+    if (end == null) end = pos;
+    return { start: Math.min(start, end), end: Math.max(start, end) };
   }
 
   // 读取 contenteditable 的纯文本（保留换行，兼容 \n 文本节点 / <br> / <div> 三种换行形态）
@@ -552,29 +652,6 @@
     return out;
   }
 
-  // 按字符偏移在 DOM 中恢复选区（重渲染 <mark> 后保持编辑光标/选区）
-  function setDomSelectionByOffsets(root, start, end) {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    let pos = 0, sNode = null, sOff = 0, eNode = null, eOff = 0, n;
-    while ((n = walker.nextNode())) {
-      const len = n.nodeValue.length;
-      if (!sNode && start <= pos + len) { sNode = n; sOff = start - pos; }
-      if (end <= pos + len) { eNode = n; eOff = end - pos; break; }
-      pos += len;
-    }
-    const range = document.createRange();
-    if (sNode) {
-      range.setStart(sNode, Math.max(0, Math.min(sOff, sNode.nodeValue.length)));
-      range.setEnd(eNode || sNode, eNode ? Math.max(0, Math.min(eOff, eNode.nodeValue.length)) : Math.max(0, Math.min(sOff, sNode.nodeValue.length)));
-    } else {
-      range.selectNodeContents(root);
-      range.collapse(false);
-    }
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-  }
-
   // ============= 3) JSON解析：着色渲染 + 字段编辑 + key 粒度联动 =============
   let lastJson = {
     ok: false,
@@ -584,8 +661,132 @@
     lines: [],
     keysToLineIndex: new Map(),
     rawRange: null,   // JSON 片段在左侧原始文本中的区间
-    compact: false    // 原始 JSON 是否单行风格（回写时保持）
+    compact: false,   // 原始 JSON 是否单行风格（回写时保持）
+    rawTokenIndex: [] // 原始文本中每个 key/值 token 的区间，用于双向选区映射
   };
+
+  // 扫描原始 JSON 文本，记录每个 key/值 token 的路径与字符区间（容忍字符串内未转义控制符）
+  function tokenizeJsonRaw(src) {
+    const out = [];
+    const n = src.length;
+    const stack = [];
+    let valuePath = [];
+    let i = 0;
+    const isWs = c => c === " " || c === "\t" || c === "\n" || c === "\r";
+    function scanString(from) {
+      let j = from + 1;
+      while (j < n) {
+        if (src[j] === "\\") { j += 2; continue; }
+        if (src[j] === '"') return j + 1;
+        j++;
+      }
+      return n;
+    }
+    function nextNonWs(from) {
+      let j = from;
+      while (j < n && isWs(src[j])) j++;
+      return j;
+    }
+    while (i < n) {
+      const c = src[i];
+      if (isWs(c) || c === ":" ) { i++; continue; }
+      if (c === ",") {
+        const f = stack[stack.length - 1];
+        if (f) {
+          if (f.type === "obj") { f.key = null; valuePath = null; }
+          else { f.idx++; valuePath = f.path.concat(f.idx); }
+        }
+        i++; continue;
+      }
+      if (c === "{" || c === "[") {
+        const path = valuePath || [];
+        if (c === "{") stack.push({ type: "obj", path, key: null });
+        else stack.push({ type: "arr", path, idx: 0 });
+        valuePath = c === "{" ? null : path.concat(0);
+        i++; continue;
+      }
+      if (c === "}" || c === "]") {
+        const f = stack.pop();
+        if (f) valuePath = f.path;
+        i++; continue;
+      }
+      if (c === '"') {
+        const end = scanString(i);
+        const text = src.slice(i, end);
+        let key = null;
+        try { key = JSON.parse(escapeControlCharsInsideJsonStrings(text)); } catch {}
+        const f = stack[stack.length - 1];
+        const after = nextNonWs(end);
+        if (f && f.type === "obj" && f.key === null && src[after] === ":") {
+          if (key != null) {
+            out.push({ kind: "key", path: f.path, key, start: i, end });
+            f.key = key;
+            valuePath = f.path.concat(key);
+          }
+        } else if (valuePath) {
+          out.push({ kind: "str", path: valuePath, start: i, end });
+        }
+        i = end; continue;
+      }
+      const numM = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(src.slice(i));
+      if (numM) {
+        if (valuePath) out.push({ kind: "num", path: valuePath, start: i, end: i + numM[0].length });
+        i += numM[0].length; continue;
+      }
+      const litM = /^(true|false|null)/.exec(src.slice(i));
+      if (litM) {
+        if (valuePath) out.push({ kind: litM[0] === "null" ? "null" : "bool", path: valuePath, start: i, end: i + litM[0].length });
+        i += litM[0].length; continue;
+      }
+      i++;
+    }
+    return out;
+  }
+
+  function rebuildRawTokenIndex() {
+    const range = lastJson.rawRange;
+    if (!range) { lastJson.rawTokenIndex = []; return; }
+    const base = range.start;
+    lastJson.rawTokenIndex = tokenizeJsonRaw(rawEl.value.slice(range.start, range.end))
+      .map(t => ({ ...t, start: t.start + base, end: t.end + base }));
+  }
+
+  function tokenId(t) {
+    return t.kind + "|" + JSON.stringify(t.path) + (t.kind === "key" ? "|" + JSON.stringify(t.key) : "");
+  }
+
+  function findRawToken(ident) {
+    const id = tokenId(ident);
+    return lastJson.rawTokenIndex.find(t => tokenId(t) === id) || null;
+  }
+
+  function clearJsonLinked() {
+    outEl.querySelectorAll(".j-linked").forEach(el => el.classList.remove("j-linked"));
+    outEl.querySelectorAll(".j-line-hl").forEach(el => el.classList.remove("j-line-hl"));
+  }
+
+  // 高亮右侧与给定 token 身份对应的字段/值及其所在行
+  function markJsonLinked(idents) {
+    clearJsonLinked();
+    if (!idents.length) return;
+    const ids = new Set(idents.map(tokenId));
+    let firstLine = null;
+    for (const span of outEl.querySelectorAll(".j-token")) {
+      const ident = {
+        kind: span.dataset.kind,
+        path: JSON.parse(span.dataset.path),
+        key: span.dataset.kind === "key" ? JSON.parse(span.dataset.key) : undefined
+      };
+      if (ids.has(tokenId(ident))) {
+        span.classList.add("j-linked");
+        if (!firstLine) firstLine = span.closest(".j-line");
+      }
+    }
+    if (firstLine) {
+      firstLine.classList.add("j-line-hl");
+      firstLine.scrollIntoView({ block: "nearest" });
+    }
+  }
 
   function buildJsonKeyIndex(prettyText) {
     const lines = prettyText.split("\n");
@@ -663,6 +864,7 @@
     const newRaw = raw.slice(0, range.start) + serial + raw.slice(range.end);
     rawEl.value = newRaw;
     lastJson.rawRange = { start: range.start, end: range.start + serial.length };
+    rebuildRawTokenIndex();
     rawInfo.textContent = `字符数：${newRaw.length}`;
     scheduleHistorySave();
     flashSync();
@@ -744,21 +946,6 @@
     rebuildJsonAux();
     const meta = outEl.querySelector(".j-meta");
     if (meta) meta.textContent = `\n/* ${describeJson(lastJson.value)}, source: ${lastJson.source} */`;
-  }
-
-  function highlightJsonLineEl(lineIndex) {
-    outEl.querySelectorAll(".j-line-hl").forEach(el => el.classList.remove("j-line-hl"));
-    const el = outEl.querySelector(`.j-line[data-line="${lineIndex}"]`);
-    if (el) {
-      el.classList.add("j-line-hl");
-      el.scrollIntoView({ block: "nearest" });
-    }
-  }
-
-  function findFirstOccurrenceInRaw(raw, needle) {
-    const s = String(raw ?? "");
-    const i = s.indexOf(needle);
-    return i >= 0 ? i : -1;
   }
 
   // ============= 3.5) 换行模式：右侧编辑 -> 左侧回写 =============
@@ -902,6 +1089,9 @@
   function update(keepSelection = false) {
     const raw = rawEl.value ?? "";
     rawInfo.textContent = `字符数：${raw.length}`;
+    rawHlRanges = [];
+    renderRawHl();
+    clearJsonLinked();
 
     if (mode === "nl") {
       outEl.setAttribute("contenteditable", supportsPlaintextOnly ? "plaintext-only" : "true");
@@ -942,88 +1132,71 @@
     lastJson.rawRange = findJsonRange(raw) || { start: 0, end: raw.length };
     lastJson.compact = !raw.slice(lastJson.rawRange.start, lastJson.rawRange.end).includes("\n");
     rebuildJsonAux();
+    rebuildRawTokenIndex();
     renderJsonPanel();
   }
 
-  // ---- 5.1 换行模式：左 -> 右 选区同步高亮
+  // ---- 5.1 左侧选区（鼠标/键盘）-> 右侧高亮
   rawEl.addEventListener("select", () => {
-    if (mode !== "nl") return;
-    if (suppressSelectEvent) return;
     const sel = getTextareaSelection(rawEl);
-    const m = lastNl.mapSrcToDst;
-    if (!m) return;
-    const rs = m[Math.min(sel.start, m.length - 1)] ?? 0;
-    const re = m[Math.min(sel.end, m.length - 1)] ?? rs;
-    lastNl.highlightRendered = { start: rs, end: re };
-    setRightHtml(applyMarkToText(lastNl.rendered, rs, re));
+    if (mode === "nl") {
+      const m = lastNl.mapSrcToDst;
+      if (!m) return;
+      const rs = m[Math.min(sel.start, m.length - 1)] ?? 0;
+      const re = m[Math.min(sel.end, m.length - 1)] ?? rs;
+      lastNl.highlightRendered = { start: rs, end: re };
+      setRightHtml(applyMarkToText(lastNl.rendered, rs, re));
+      outEl.querySelector("mark")?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (!lastJson.ok || sel.start === sel.end) { clearJsonLinked(); return; }
+    const hits = lastJson.rawTokenIndex.filter(t => t.start < sel.end && t.end > sel.start);
+    markJsonLinked(hits);
   });
 
-  // ---- 5.2 换行模式：右 -> 左（不抢右侧编辑焦点）
-  function getRightSelectionText() {
+  // ---- 5.2 右侧选区（鼠标/键盘）-> 左侧叠层高亮
+  function handleRightSelection() {
     const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0) return "";
-    return sel.toString();
+    if (!sel || sel.rangeCount === 0) { setRawHlRanges([]); return; }
+    const r = sel.getRangeAt(0);
+    const inOut = outEl.contains(r.startContainer) && outEl.contains(r.endContainer);
+    if (!inOut || r.collapsed) {
+      if (document.activeElement !== rawEl) setRawHlRanges([]);
+      if (inOut && r.collapsed && mode === "json") clearJsonLinked();
+      return;
+    }
+    if (mode === "nl") {
+      const off = getDomSelectionOffsets(outEl);
+      const m2 = lastNl.mapDstToSrc;
+      if (!off || !m2) return;
+      const ls = m2[Math.min(off.start, m2.length - 1)] ?? 0;
+      const le = m2[Math.min(off.end, m2.length - 1)] ?? ls;
+      setRawHlRanges([[ls, le]], true);
+      return;
+    }
+    if (!lastJson.ok) return;
+    const idents = [];
+    for (const span of outEl.querySelectorAll(".j-token")) {
+      if (r.intersectsNode(span)) {
+        idents.push({
+          kind: span.dataset.kind,
+          path: JSON.parse(span.dataset.path),
+          key: span.dataset.kind === "key" ? JSON.parse(span.dataset.key) : undefined
+        });
+      }
+    }
+    const ranges = idents.map(findRawToken).filter(Boolean).map(t => [t.start, t.end]);
+    setRawHlRanges(ranges, true);
   }
 
-  outEl.addEventListener("mouseup", () => {
-    if (mode !== "nl") return;
-    const t = getRightSelectionText();
-    if (!t) return;
-
-    const start = lastNl.rendered.indexOf(t);
-    if (start < 0) return;
-    const end = start + t.length;
-
-    const m2 = lastNl.mapDstToSrc;
-    if (!m2) return;
-
-    const ls = m2[Math.min(start, m2.length - 1)] ?? 0;
-    const le = m2[Math.min(end, m2.length - 1)] ?? ls;
-
-    lastNl.highlightRendered = { start, end };
-    setRightHtml(applyMarkToText(lastNl.rendered, start, end));
-    setDomSelectionByOffsets(outEl, start, end); // 重渲染后恢复右侧选区，编辑不中断
-    setRawSelectionNoFocus(ls, le);
-  });
-
-  // ---- 5.3 JSON模式：右 -> 左（行级定位，不破坏 token 编辑）
-  outEl.addEventListener("mouseup", () => {
-    if (mode !== "json") return;
-    if (!lastJson.ok) return;
-
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0) return;
-
-    let node = sel.getRangeAt(0).startContainer;
-    let el = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
-    const lineEl = el && el.closest ? el.closest(".j-line") : null;
-    if (!lineEl || !outEl.contains(lineEl)) return;
-
-    const li = Number(lineEl.dataset.line);
-    highlightJsonLineEl(li);
-
-    const keyRe = /^\s*"([^"]+)"\s*:/;
-    const m = (lastJson.lines[li] || "").match(keyRe);
-    if (m) {
-      const needle = `"${m[1]}"`;
-      const pos = findFirstOccurrenceInRaw(rawEl.value, needle);
-      if (pos >= 0) setRawSelectionNoFocus(pos, pos + needle.length);
-    }
-  });
-
-  // ---- 5.4 JSON模式：左 -> 右
-  rawEl.addEventListener("mouseup", () => {
-    if (mode !== "json") return;
-    if (!lastJson.ok) return;
-
-    const sel = rawEl.value.slice(rawEl.selectionStart, rawEl.selectionEnd);
-    const m = sel.match(/"([^"]+)"/);
-    if (!m) return;
-    const key = m[1];
-
-    const line = lastJson.keysToLineIndex.get(key);
-    if (line == null) return;
-    highlightJsonLineEl(line);
+  let selChangePending = false;
+  document.addEventListener("selectionchange", () => {
+    if (selChangePending) return;
+    selChangePending = true;
+    requestAnimationFrame(() => {
+      selChangePending = false;
+      handleRightSelection();
+    });
   });
 
   // ---- 5.5 右侧编辑：input 实时同步左侧
